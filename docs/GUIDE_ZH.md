@@ -9,7 +9,7 @@
 ```bash
 pip install -i https://pypi.tuna.tsinghua.edu.cn/simple -e .
 # 如需本地计算 0-100 标度分，请安装官方 veckit（或命令中传入 --veckit-dir）：
-pip install git+https://github.com/aristoteleo/vec_baselines.git
+pip install git+https://github.com/aristoteleo/veckit.git
 ```
 
 > **配套生态工具链**：`vec-preflight-cn`（格式与证据门禁） · `vec-baseline-bench-cn`（无泄漏多基线评测） · `vec-metric-lens-cn`（基因/细胞类型归因与置信区间） · `vec-spatial-qc-cn`（3D 空间几何与邻域质控）。

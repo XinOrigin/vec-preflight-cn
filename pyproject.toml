@@ -10,19 +10,19 @@ readme = "README.md"
 license = {text = "MIT"}
 requires-python = ">=3.10"
 dependencies = [
-    "numpy",
-    "scipy",
-    "anndata",
+    "numpy>=1.24",
+    "scipy>=1.10",
+    "anndata>=0.10",
 ]
 
 [project.optional-dependencies]
 scoring = [
-    "scikit-learn",
-    "veckit @ git+https://github.com/aristoteleo/vec_baselines.git",
+    "scikit-learn>=1.3",
+    "veckit @ git+https://github.com/aristoteleo/veckit.git",
 ]
 dev = [
-    "pytest",
-    "scikit-learn",
+    "pytest>=7.4",
+    "scikit-learn>=1.3",
 ]
 
 [project.scripts]
