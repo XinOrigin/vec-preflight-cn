@@ -13,7 +13,7 @@ import numpy as np
 
 from .evidence import validate_evidence_bundle
 from .skill_score import rescale_panel_to_skill
-from .validator import validate_h5ad
+from .validator import BOARD_SPECS, validate_h5ad
 
 
 def _load_veckit_scorer(veckit_dir: Path | None = None):
@@ -75,6 +75,25 @@ def run_rescaled_score(
 ) -> dict[str, Any]:
     """Run veckit on pred, floor (copy_last / wt_identity), and split-half or replicate ceiling."""
     task = task.upper()
+    if Path(input_path).resolve() == Path(target_path).resolve():
+        raise ValueError("input_path and target_path are identical; scoring requires an independent prediction.")
+    if ceiling_target_path is not None:
+        if Path(ceiling_target_path).resolve() == Path(target_path).resolve():
+            raise ValueError(
+                "ceiling_target_path must be an independent biological replicate, not identical to target_path."
+            )
+        if Path(ceiling_target_path).resolve() == Path(input_path).resolve():
+            raise ValueError(
+                "ceiling_target_path must not be identical to input_path."
+            )
+        ceil_ad = ad.read_h5ad(ceiling_target_path)
+        tgt_ad = ad.read_h5ad(target_path)
+        overlap = {str(x) for x in ceil_ad.obs_names} & {str(x) for x in tgt_ad.obs_names}
+        if overlap:
+            raise ValueError(
+                f"ceiling_target_path and target_path share {len(overlap)} overlapping obs_names; "
+                "replicate ceiling requires disjoint biological replicates."
+            )
     score_mod = _load_veckit_scorer(veckit_dir)
 
     pred_metrics = _run_veckit(
@@ -140,20 +159,21 @@ def _print_check_human(report) -> None:
 
 def _print_score_human(payload: dict[str, Any]) -> None:
     sk = payload["skill"]
+    score_key = "official_skill_100"
     print(f"[vec-preflight score] {payload['task']} ({payload.get('ceiling_mode', 'split_half')}) "
-          f"— Headline skill: {sk['headline_skill_100']:.2f} / 100 "
-          f"(floor=50.00, beats_floor={sk['beats_floor']})")
-    groups_str = ", ".join(
-        f"{k}={'N/A(inv)' if v is None else f'{v:.2f}'}" for k, v in sk["group_scores_100"].items()
-    )
+          f"— {score_key}: {sk[score_key]:.2f} / 100 "
+          f"(floor=50.00, complete={sk['complete']}, beats_floor={sk['beats_floor']})")
+    groups_str = ", ".join(f"{k}={v:.2f}" for k, v in sk["group_scores_100"].items())
     print("  Groups:", groups_str)
     print(f"  {'Metric':22s} {'Pred':>10s} {'Floor':>10s} {'Ceiling':>10s} {'Skill(0-100)':>13s} {'Anchor':>10s}")
+    def _fmt(v: Any) -> str:
+        return "None" if v is None else f"{v:.5g}"
+
     for name, row in sk["per_metric"].items():
-        fmt = lambda v: "None" if v is None else f"{v:.5g}"
         sk_str = "N/A" if row["skill_100"] is None else f"{row['skill_100']:.2f}"
         print(
-            f"  {name:22s} {fmt(row['raw']):>10s} {fmt(row['floor']):>10s} "
-            f"{fmt(row['ceiling']):>10s} {sk_str:>13s} {row.get('anchor_status', 'ok'):>10s}"
+            f"  {name:22s} {_fmt(row['raw']):>10s} {_fmt(row['floor']):>10s} "
+            f"{_fmt(row['ceiling']):>10s} {sk_str:>13s} {row.get('anchor_status', 'ok'):>10s}"
         )
     for w in sk.get("warnings", []):
         print(f"  [WARN] {w}")
@@ -171,10 +191,15 @@ def main(argv: list[str] | None = None) -> int:
     p_check.add_argument("--task", required=True, choices=["T1", "T2", "T3"])
     p_check.add_argument("--input", required=True, type=Path, help="Candidate .h5ad file")
     p_check.add_argument("--reference", type=Path, help="Reference stage .h5ad (checks exact gene panel & scale)")
+    p_check.add_argument("--board", choices=sorted(BOARD_SPECS), help="Enforce an official board's cell/gene contract")
+    p_check.add_argument("--genes-panel", type=Path, help="Official .genes.txt panel (requires --board)")
     p_check.add_argument("--allow-reorder", action="store_true", help="Treat gene order mismatch as WARN instead of FAIL")
     p_check.add_argument("--json", action="store_true", help="Print JSON output")
 
-    p_score = sub.add_parser("score", help="Score via veckit and rescale onto the official 0..100 (floor=50) skill board.")
+    p_score = sub.add_parser(
+        "score",
+        help="Score via veckit using official T1/T2/T3 weights and 0..100 skill scaling.",
+    )
     p_score.add_argument("--task", required=True, choices=["T1", "T2", "T3"])
     p_score.add_argument("--input", required=True, type=Path)
     p_score.add_argument("--target", required=True, type=Path)
@@ -188,14 +213,21 @@ def main(argv: list[str] | None = None) -> int:
 
     p_ev = sub.add_parser("check-evidence", help="Validate an Agent Team (Track 2) evidence directory before upload.")
     p_ev.add_argument("--dir", required=True, type=Path, help="Directory holding trajectory, prompts, and/or harness files")
+    p_ev.add_argument("--framework", help="Agent framework name (or set metadata.json)")
+    p_ev.add_argument("--model-version", help="Exact model version (or set metadata.json)")
     p_ev.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
 
     if args.cmd == "check":
-        report = validate_h5ad(
-            args.input, args.task, args.reference, allow_reorder=args.allow_reorder
-        )
+        try:
+            report = validate_h5ad(
+                args.input, args.task, args.reference, allow_reorder=args.allow_reorder,
+                board=args.board, genes_panel=args.genes_panel,
+            )
+        except ValueError as exc:
+            print(f"[vec-preflight] invalid arguments: {exc}", file=sys.stderr)
+            return 2
         if args.json:
             print(json.dumps(report.to_dict(), indent=2, ensure_ascii=False))
         else:
@@ -221,7 +253,7 @@ def main(argv: list[str] | None = None) -> int:
         return 0
 
     if args.cmd == "check-evidence":
-        rep = validate_evidence_bundle(args.dir)
+        rep = validate_evidence_bundle(args.dir, framework=args.framework, model_version=args.model_version)
         if args.json:
             print(json.dumps(rep.to_dict(), indent=2, ensure_ascii=False))
         else:

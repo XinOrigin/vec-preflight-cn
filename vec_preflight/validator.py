@@ -15,8 +15,20 @@ import anndata as ad
 import numpy as np
 from scipy import sparse
 
-
 TASKS_REQUIRING_SPATIAL_3D = {"T2", "T3"}
+MAX_FILE_BYTES = 1200 * 1000 * 1000
+
+BOARD_SPECS: dict[str, dict[str, Any]] = {
+    "T1:val": {"genes": 32285, "min_cells": 1000, "max_cells": 5118},
+    "T2:embryo:val_interp": {"genes": 498, "min_cells": 583, "max_cells": 5000},
+    "T2:heart:val_extrap": {"genes": 500, "min_cells": 1000, "max_cells": 25179},
+    "T2:heart:val_interp": {"genes": 500, "min_cells": 1000, "max_cells": 17616},
+    "T3:gata4": {"genes": 500, "min_cells": 1000, "max_cells": 7449},
+    "T1:test": {"genes": 32285, "min_cells": 638, "max_cells": 5118},
+    "T2:heart:test_extrap": {"genes": 500, "min_cells": 1000, "max_cells": 34641},
+    "T2:embryo:test_interp": {"genes": 497, "min_cells": 1000, "max_cells": 5000},
+    "T3:bcatenin": {"genes": 500, "min_cells": 1000, "max_cells": 7449},
+}
 
 
 @dataclass
@@ -47,13 +59,48 @@ class PreflightReport:
         }
 
 
-def _to_dense_float32(X: Any) -> np.ndarray:
-    arr = X.toarray() if sparse.issparse(X) else np.asarray(X)
-    return arr.astype(np.float32, copy=False)
+def _matrix_stats(X: Any) -> dict[str, Any]:
+    if sparse.issparse(X):
+        data = X.data
+        csc = X.tocsc(copy=False)
+        n_rows, n_cols = csc.shape
+        denom = max(n_rows, 1)
+        row_mean = np.asarray(csc.sum(axis=1), dtype=np.float64).ravel() / max(n_cols, 1)
+        nnz_per_col = np.diff(csc.indptr)
+        gene_mean = np.asarray(csc.sum(axis=0), dtype=np.float64).ravel() / denom
+        if csc.data.size:
+            diff_sq = np.square(csc.data.astype(np.float64) - np.repeat(gene_mean, nnz_per_col))
+            col_idx = np.repeat(np.arange(n_cols, dtype=np.int64), nnz_per_col)
+            stored_ss = np.bincount(col_idx, weights=diff_sq, minlength=n_cols)
+        else:
+            stored_ss = np.zeros(n_cols, dtype=np.float64)
+        zero_ss = (n_rows - nnz_per_col) * np.square(gene_mean)
+        gene_std = np.sqrt(np.maximum((stored_ss + zero_ss) / denom, 0.0))
+        return {
+            "finite": bool(np.isfinite(data).all()),
+            "min": float(data.min()) if data.size else 0.0,
+            "max": float(data.max()) if data.size else 0.0,
+            "negative_count": int((data < 0).sum()),
+            "non_finite_count": int(data.size - np.isfinite(data).sum()),
+            "nonzero": data[data != 0],
+            "row_mean": row_mean,
+            "gene_std": gene_std,
+        }
+    arr = np.asarray(X)
+    return {
+        "finite": bool(np.isfinite(arr).all()),
+        "min": float(np.nanmin(arr)) if arr.size else 0.0,
+        "max": float(np.nanmax(arr)) if arr.size else 0.0,
+        "negative_count": int((arr < 0).sum()),
+        "non_finite_count": int(arr.size - np.isfinite(arr).sum()),
+        "nonzero": arr[arr != 0],
+        "row_mean": arr.mean(axis=1),
+        "gene_std": arr.std(axis=0),
+    }
 
 
-def _nonzero_integer_fraction(X: np.ndarray) -> float:
-    nz = X[X > 0]
+def _nonzero_integer_fraction(nonzero: np.ndarray) -> float:
+    nz = nonzero[nonzero > 0]
     if nz.size == 0:
         return 0.0
     sample = nz[:500_000]
@@ -66,11 +113,17 @@ def validate_h5ad(
     reference_path: str | Path | None = None,
     *,
     allow_reorder: bool = False,
+    board: str | None = None,
+    genes_panel: str | Path | None = None,
 ) -> PreflightReport:
-    """Validate a candidate .h5ad submission offline against VEC T1/T2/T3 contracts."""
+    """Validate a candidate .h5ad submission offline against VEC contracts."""
     task = task.upper()
     if task not in {"T1", "T2", "T3"}:
         raise ValueError(f"Unsupported task {task!r}; expected T1, T2, or T3")
+    if board is not None and board not in BOARD_SPECS:
+        raise ValueError(f"Unsupported board {board!r}; expected one of {sorted(BOARD_SPECS)}")
+    if board is not None and not board.startswith(task + ":"):
+        raise ValueError(f"Board {board!r} does not belong to {task}")
 
     in_path = Path(input_path)
     ref_path = Path(reference_path) if reference_path is not None else None
@@ -80,9 +133,22 @@ def validate_h5ad(
         checks.append(CheckItem("file_exists", "FAIL", f"Input file not found: {in_path}"))
         return PreflightReport(task, str(in_path), str(ref_path) if ref_path else None, False, checks)
 
+    file_size = in_path.stat().st_size
+    if file_size > MAX_FILE_BYTES:
+        checks.append(CheckItem("file_size", "FAIL", f"Input exceeds official 1200 MB limit: {file_size} bytes."))
+    else:
+        checks.append(CheckItem("file_size", "PASS", f"Input is {file_size} bytes (limit 1200 MB)."))
+
+    if board is not None:
+        spec = BOARD_SPECS[board]
+        checks.append(CheckItem(
+            "board_id", "PASS", f"Validated against official board {board}.",
+            {"n_genes": spec["genes"], "min_cells": spec["min_cells"], "max_cells": spec["max_cells"]},
+        ))
+
     try:
         adata = ad.read_h5ad(in_path)
-    except Exception as exc:
+    except Exception as exc:  # noqa: BLE001
         checks.append(CheckItem("h5ad_readable", "FAIL", f"Failed to read .h5ad file: {exc}"))
         return PreflightReport(task, str(in_path), str(ref_path) if ref_path else None, False, checks)
 
@@ -99,15 +165,47 @@ def validate_h5ad(
         checks.append(CheckItem("non_empty", "FAIL", f"Matrix must be non-empty, got shape {adata.shape}."))
         return PreflightReport(task, str(in_path), str(ref_path) if ref_path else None, False, checks)
 
-    # 1. Expression matrix shape, finiteness, and non-negativity
-    X = _to_dense_float32(adata.X)
+    if board is not None:
+        spec = BOARD_SPECS[board]
+        if not spec["min_cells"] <= adata.n_obs <= spec["max_cells"]:
+            checks.append(CheckItem(
+                "board_cell_count", "FAIL",
+                f"{board} requires {spec['min_cells']}–{spec['max_cells']} cells, got {adata.n_obs}.",
+            ))
+        else:
+            checks.append(CheckItem(
+                "board_cell_count", "PASS",
+                f"{adata.n_obs} cells within {spec['min_cells']}–{spec['max_cells']}.",
+            ))
+        if adata.n_vars != spec["genes"]:
+            checks.append(CheckItem(
+                "board_gene_count", "FAIL",
+                f"{board} requires {spec['genes']} genes, got {adata.n_vars}.",
+            ))
+        else:
+            checks.append(CheckItem("board_gene_count", "PASS", f"Official gene count {adata.n_vars}."))
+
+    # 1. Expression matrix shape, dtype, finiteness, and non-negativity
+    X = adata.X
     if X.ndim != 2:
         checks.append(CheckItem("matrix_2d", "FAIL", f"prediction.X must be 2D, got ndim={X.ndim}."))
     else:
-        checks.append(CheckItem("matrix_2d", "PASS", f"prediction.X is 2D float32 {list(X.shape)}."))
+        checks.append(CheckItem("matrix_2d", "PASS", f"prediction.X is 2D {list(X.shape)}."))
 
-    if not np.isfinite(X).all():
-        n_bad = int(np.size(X) - np.isfinite(X).sum())
+    if X.dtype != np.float32:
+        checks.append(
+            CheckItem(
+                "matrix_dtype",
+                "FAIL",
+                f"prediction.X must be float32, got {X.dtype}; use adata.X = adata.X.astype(np.float32).",
+            )
+        )
+    else:
+        checks.append(CheckItem("matrix_dtype", "PASS", "prediction.X has dtype float32."))
+
+    stats = _matrix_stats(X)
+    if not stats["finite"]:
+        n_bad = stats["non_finite_count"]
         checks.append(
             CheckItem(
                 "matrix_finite",
@@ -119,10 +217,10 @@ def validate_h5ad(
     else:
         checks.append(CheckItem("matrix_finite", "PASS", "All entries in prediction.X are finite."))
 
-    x_min = float(np.nanmin(X)) if X.size else 0.0
-    x_max = float(np.nanmax(X)) if X.size else 0.0
-    if x_min < 0.0:
-        n_neg = int((X < 0).sum())
+    x_min = stats["min"]
+    x_max = stats["max"]
+    if stats["negative_count"] > 0:
+        n_neg = stats["negative_count"]
         checks.append(
             CheckItem(
                 "matrix_nonnegative",
@@ -143,8 +241,8 @@ def validate_h5ad(
         )
 
     # 2. Scale / raw-count heuristic (veckit never renormalizes submissions)
-    int_frac = _nonzero_integer_fraction(X)
-    lib_mean = float(np.mean(X.sum(axis=1)))
+    int_frac = _nonzero_integer_fraction(stats["nonzero"])
+    lib_mean = float(stats["row_mean"].mean() * X.shape[1])
     if x_max > 20.0 and int_frac > 0.95:
         checks.append(
             CheckItem(
@@ -167,7 +265,7 @@ def validate_h5ad(
         )
 
     # 3. Population collapse check (catches single-cell broadcast / mean collapse)
-    gene_std = X.std(axis=0)
+    gene_std = stats["gene_std"]
     mean_std = float(np.mean(gene_std))
     active_genes = int((gene_std > 1e-6).sum())
     if adata.n_obs > 1 and active_genes == 0:
@@ -201,6 +299,17 @@ def validate_h5ad(
 
     # 4. Duplicate var_names check
     pred_genes = [str(g) for g in adata.var_names]
+    if genes_panel is not None:
+        panel_path = Path(genes_panel)
+        try:
+            panel_genes = [line.strip() for line in panel_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+        except OSError as exc:
+            checks.append(CheckItem("board_panel", "FAIL", f"Cannot read gene panel: {exc}"))
+        else:
+            if panel_genes == pred_genes:
+                checks.append(CheckItem("board_panel", "PASS", f"Exact official panel order ({len(pred_genes)} genes)."))
+            else:
+                checks.append(CheckItem("board_panel", "FAIL", "Gene names/order do not match the official board panel."))
     if len(set(pred_genes)) != len(pred_genes):
         checks.append(
             CheckItem(
@@ -236,8 +345,9 @@ def validate_h5ad(
                         "gene_panel_alignment",
                         status,
                         "Same gene set as reference, but column order differs. "
-                        "Reorder columns with `adata[:, ref.var_names].copy()` before submission.",
-                        {"expected_genes": len(ref_genes), "order_mismatch": True},
+                        "NOT upload-ready for online leaderboard (only local `score_h5ad --allow-reorder` "
+                        "reorders columns); reorder with `adata[:, ref.var_names].copy()` before upload.",
+                        {"expected_genes": len(ref_genes), "order_mismatch": True, "upload_ready": False},
                     )
                 )
             else:
@@ -254,8 +364,8 @@ def validate_h5ad(
                     )
                 )
 
-            ref_X = _to_dense_float32(ref_adata.X)
-            ref_lib_mean = float(np.mean(ref_X.sum(axis=1)))
+            ref_stats = _matrix_stats(ref_adata.X)
+            ref_lib_mean = float(ref_stats["row_mean"].mean() * ref_adata.n_vars)
             if ref_lib_mean > 0:
                 ratio = lib_mean / ref_lib_mean
                 if ratio < 0.2 or ratio > 5.0:
@@ -351,12 +461,14 @@ def validate_h5ad(
         )
 
     ok = all(c.status != "FAIL" for c in checks)
+    order_mismatch = any(bool(c.detail.get("order_mismatch")) for c in checks)
     summary = {
         "n_obs": int(adata.n_obs),
         "n_vars": int(adata.n_vars),
         "pass_count": sum(c.status == "PASS" for c in checks),
         "warn_count": sum(c.status == "WARN" for c in checks),
         "fail_count": sum(c.status == "FAIL" for c in checks),
+        "upload_ready": bool(ok and not order_mismatch),
     }
     return PreflightReport(
         task=task,

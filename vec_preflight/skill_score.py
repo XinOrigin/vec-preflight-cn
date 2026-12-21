@@ -22,7 +22,7 @@ METRIC_SPECS: dict[str, tuple[str, bool]] = {
     # metric_name: (direction: "higher" | "lower", take_abs_first)
     "de_score": ("higher", False),
     "de_direction": ("higher", False),
-    "severity_slope": ("higher", False),
+    "severity_slope": ("lower", True),
     "energy_distance": ("lower", False),
     "mmd_u": ("lower", False),
     "variogram": ("lower", False),
@@ -38,22 +38,28 @@ METRIC_SPECS: dict[str, tuple[str, bool]] = {
 T1_QUESTION_GROUPS: list[tuple[str, float, list[str]]] = [
     ("de_gene_recovery", 0.25, ["de_score"]),
     ("change_direction", 0.25, ["de_direction"]),
-    ("cell_state_distribution", 0.30, ["mmd_u", "energy_distance"]),
+    ("cell_state_distribution", 0.30, ["mmd_u"]),
     ("gene_gene_covariation", 0.20, ["variogram"]),
 ]
 
-# Equal-question groupings for T2/T3 local diagnostic summaries
+# Official T2/T3 weights from vec_docs_zh/reference.py and vec-baseline-bench-cn.
 T2_QUESTION_GROUPS: list[tuple[str, float, list[str]]] = [
-    ("expression_de", 0.25, ["de_score", "de_direction"]),
-    ("expression_distribution", 0.25, ["mmd_u", "energy_distance", "variogram"]),
-    ("spatial_shape", 0.25, ["d2_shape", "sliced_wasserstein", "occupancy_dice"]),
-    ("growth_and_local", 0.25, ["scale_log_ratio", "count_log_ratio", "neighborhood_mmd"]),
+    ("de_score", 0.125, ["de_score"]),
+    ("de_direction", 0.125, ["de_direction"]),
+    ("mmd_u", 0.15, ["mmd_u"]),
+    ("variogram", 0.10, ["variogram"]),
+    ("d2_shape", 0.25 / 3.0, ["d2_shape"]),
+    ("occupancy_dice", 0.25 / 3.0, ["occupancy_dice"]),
+    ("scale_log_ratio", 0.25 / 3.0, ["scale_log_ratio"]),
+    ("neighborhood_mmd", 0.25, ["neighborhood_mmd"]),
 ]
 
 T3_QUESTION_GROUPS: list[tuple[str, float, list[str]]] = [
-    ("perturbation_response", 0.40, ["de_score", "de_direction", "severity_slope"]),
-    ("mutant_distribution", 0.30, ["mmd_u", "variogram"]),
-    ("spatial_shape", 0.30, ["d2_shape", "sliced_wasserstein", "occupancy_dice", "scale_log_ratio", "count_log_ratio", "neighborhood_mmd"]),
+    ("de_score", 0.30, ["de_score"]),
+    ("de_direction", 0.25, ["de_direction"]),
+    ("severity_slope", 0.25, ["severity_slope"]),
+    ("mmd_u", 0.12, ["mmd_u"]),
+    ("variogram", 0.08, ["variogram"]),
 ]
 
 TASK_GROUPS = {"T1": T1_QUESTION_GROUPS, "T2": T2_QUESTION_GROUPS, "T3": T3_QUESTION_GROUPS}
@@ -128,8 +134,11 @@ def rescale_panel_to_skill(
 
     per_metric: dict[str, dict[str, Any]] = {}
     inverted_metrics: list[str] = []
+    task_members = {m for _, _, members in TASK_GROUPS[task] for m in members}
+    if task == "T1":
+        task_members.add("energy_distance")
     for name, (direction, take_abs) in METRIC_SPECS.items():
-        if name not in pred_metrics and name not in floor_metrics:
+        if name not in task_members:
             continue
         status = classify_anchor(
             floor_metrics.get(name),
@@ -137,8 +146,9 @@ def rescale_panel_to_skill(
             direction=direction,
             take_abs=take_abs,
         )
-        if status == "inverted":
-            inverted_metrics.append(name)
+        if status in {"inverted", "missing"}:
+            if status == "inverted":
+                inverted_metrics.append(name)
             skill_100: float | None = None
         else:
             sk = compute_metric_skill(
@@ -148,7 +158,8 @@ def rescale_panel_to_skill(
                 direction=direction,
                 take_abs=take_abs,
             )
-            skill_100 = round(sk * 100.0, 2)
+            value = pred_metrics.get(name)
+            skill_100 = round(sk * 100.0, 2) if value is not None and math.isfinite(value) else None
         per_metric[name] = {
             "raw": pred_metrics.get(name),
             "floor": floor_metrics.get(name),
@@ -161,36 +172,41 @@ def rescale_panel_to_skill(
     if inverted_metrics:
         warnings.append(
             f"Inverted ceiling anchor on {', '.join(inverted_metrics)} (ceiling worse than floor). "
-            "Excluded from rescaled headline skill to avoid inflating floor=50 to 100. "
+            "Zero-scored without renormalizing and marked incomplete to avoid inflating the floor to 100. "
             "This happens on small subsamples (<500 cells) where split-half variance exceeds stage shift; "
             "evaluate on full-size embryos or pass --ceiling-target <replicate.h5ad>."
         )
 
-    group_scores: dict[str, float | None] = {}
+    group_scores: dict[str, float] = {}
     headline = 0.0
-    total_weight = 0.0
+    complete = True
     for group_name, weight, members in TASK_GROUPS[task]:
         present = [
             per_metric[m]["skill_100"]
             for m in members
             if m in per_metric and per_metric[m]["skill_100"] is not None
         ]
-        if not present:
-            if any(m in per_metric for m in members):
-                group_scores[group_name] = None
-            continue
-        g_score = sum(present) / len(present)
-        group_scores[group_name] = round(g_score, 2)
-        headline += weight * g_score
-        total_weight += weight
+        if len(present) != len(members):
+            complete = False
+            group_scores[group_name] = 0.0
+        else:
+            g_score = sum(present) / len(present)
+            group_scores[group_name] = round(g_score, 2)
+            headline += weight * g_score
 
-    headline_score = round(headline / total_weight, 2) if total_weight > 0 else 0.0
-    return {
+    headline_score = round(headline, 2)
+    score_mode = "official_formula" if complete else "local_diagnostic"
+    out: dict[str, Any] = {
         "task": task,
-        "weights_source": "official" if task == "T1" else "local_diagnostic",
-        "headline_skill_100": headline_score,
-        "beats_floor": headline_score > 50.0,
+        "weights_source": "official",
+        "score_mode": score_mode,
+        "official_skill_100": headline_score,
+        "complete": complete,
+        "beats_floor": complete and headline_score > 50.0,
         "group_scores_100": group_scores,
         "per_metric": per_metric,
         "warnings": warnings,
     }
+    if not complete:
+        out["local_diagnostic_skill_100"] = headline_score
+    return out

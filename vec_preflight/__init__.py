@@ -6,8 +6,8 @@ from .validator import PreflightReport, validate_h5ad
 
 __all__ = [
     "PreflightReport",
-    "validate_h5ad",
     "compute_metric_skill",
     "rescale_panel_to_skill",
     "validate_evidence_bundle",
+    "validate_h5ad",
 ]
